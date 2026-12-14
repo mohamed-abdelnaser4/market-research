@@ -1,0 +1,14 @@
+.venv/
+uv.lock.bak
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+node_modules/
+frontend/dist/
+.env
+.env.*
+*.log
+.DS_Store
+.azure
+.azure/

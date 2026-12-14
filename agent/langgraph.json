@@ -1,0 +1,6 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "market_research": "./src/market_research_agent/graph.py:build_hosted_graph"
+  }
+}

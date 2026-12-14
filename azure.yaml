@@ -1,0 +1,57 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
+
+infra:
+    provider: microsoft.foundry
+name: market-research
+services:
+    market-research:
+        codeConfiguration:
+            dependencyResolution: remote_build
+            entryPoint: -m langchain_azure_ai.agents.hosting.run --protocol responses
+            runtime: python_3_13
+        container:
+            resources:
+                cpu: "0.5"
+                memory: 1Gi
+        env:
+            AZURE_AI_MODEL_DEPLOYMENT_NAME: gpt-5-mini
+            MARKET_RESEARCH_MEMORY: foundry
+            MARKET_RESEARCH_MODEL: foundry
+            MARKET_RESEARCH_TOOLS: tavily
+            MARKET_RESEARCH_WEB_SEARCH: foundry
+            MEMORY_STORE_CHAT_MODEL_DEPLOYMENT_NAME: gpt-5-mini
+            MEMORY_STORE_EMBEDDING_MODEL_DEPLOYMENT_NAME: text-embedding-3-small
+            MEMORY_STORE_NAME: market-research-memory
+            PYTHONNOUSERSITE: "1"
+            TAVILY_API_KEY: ${TAVILY_API_KEY}
+            TOOLBOX_NAME: agent-tools
+        host: azure.ai.agent
+        kind: hosted
+        language: python
+        name: market-research
+        project: agent
+        protocols:
+            - protocol: responses
+              version: 2.0.0
+        uses:
+            - market-research-project
+    market-research-project:
+        deployments:
+            - model:
+                format: OpenAI
+                name: gpt-5-mini
+                version: "2025-08-07"
+              name: gpt-5-mini
+              sku:
+                capacity: 500
+                name: GlobalStandard
+            - model:
+                format: OpenAI
+                name: text-embedding-3-small
+                version: "1"
+              name: text-embedding-3-small
+              sku:
+                capacity: 10
+                name: GlobalStandard
+        endpoint: https://market-research.services.ai.azure.com/api/projects/market-research-project
+        host: azure.ai.project

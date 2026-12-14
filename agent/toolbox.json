@@ -1,0 +1,10 @@
+{
+  "name": "agent-tools",
+  "description": "Web search for the market research agent",
+  "tools": [
+    {
+      "type": "web_search",
+      "name": "web"
+    }
+  ]
+}
