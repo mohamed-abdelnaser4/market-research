@@ -12,3 +12,5 @@ frontend/dist/
 .DS_Store
 .azure
 .azure/
+opencode.json
+AGENTS.md
