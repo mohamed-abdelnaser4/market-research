@@ -196,6 +196,10 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               value: cosmos.properties.documentEndpoint
             }
             {
+              name: 'TRUST_FORWARDED_HEADERS'
+              value: 'true'
+            }
+            {
               name: 'KILL_SWITCH'
               value: 'false'
             }

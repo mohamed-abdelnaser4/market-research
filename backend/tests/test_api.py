@@ -271,3 +271,20 @@ def test_cosmos_rate_limiter_windows():
 
     asyncio.run(scenario())
     assert all(item.get("ttl", 0) > 0 for item in container.items.values())
+
+
+def test_client_ip_uses_rightmost_forwarded_address():
+    from starlette.requests import Request
+
+    from app.security import client_ip
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "headers": [(b"x-forwarded-for", b"1.2.3.4, 5.6.7.8")],
+        "client": ("10.0.0.1", 1234),
+    }
+    request = Request(scope)
+    assert client_ip(request, trust_forwarded_headers=True) == "5.6.7.8"
+    assert client_ip(request, trust_forwarded_headers=False) == "10.0.0.1"

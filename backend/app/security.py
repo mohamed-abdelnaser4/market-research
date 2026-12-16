@@ -8,7 +8,7 @@ def client_ip(request: Request, *, trust_forwarded_headers: bool) -> str:
     if trust_forwarded_headers:
         forwarded = request.headers.get("x-forwarded-for")
         if forwarded:
-            return forwarded.split(",")[0].strip()
+            return forwarded.split(",")[-1].strip()
     if request.client is None:
         return "unknown"
     return request.client.host
