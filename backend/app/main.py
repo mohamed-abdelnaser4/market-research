@@ -3,12 +3,10 @@ import json
 import logging
 import os
 import time
-import uuid
 from dataclasses import asdict
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from market_research_agent import CEILINGS, DEFAULTS, clamp_config
 from market_research_agent.tools.page_reader import TavilyAuthError, TavilyQuotaExhausted
@@ -22,6 +20,7 @@ from .agent_client import (
 )
 from .gate import RunGate
 from .rate_limit import CosmosRateLimiter, InMemoryRateLimiter, RateLimiter
+from .runs import RunRecord, RunRegistry
 from .security import client_ip, daily_salt, hash_ip
 from .settings import Settings, load_settings
 
@@ -35,10 +34,6 @@ class ResearchRequest(BaseModel):
     rounds: int | None = None
     subquestions: int | None = None
     sources_per_subquestion: int | None = None
-
-
-def sse(event: str, data: dict) -> str:
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
 def _configure_telemetry() -> None:
@@ -93,6 +88,7 @@ def create_app(
             )
     limiter = rate_limiter
     gate = RunGate(resolved.max_concurrent_runs)
+    registry = RunRegistry()
 
     app = FastAPI(title="Market Research API")
 
@@ -116,7 +112,7 @@ def create_app(
         }
 
     @app.post("/api/research")
-    async def research(payload: ResearchRequest, request: Request) -> StreamingResponse:
+    async def research(payload: ResearchRequest, request: Request) -> dict:
         idea = payload.idea.strip()
         if not idea:
             raise HTTPException(status_code=422, detail="Idea text is required.")
@@ -157,59 +153,89 @@ def create_app(
             memory_scope=f"user-{ip_hash}",
             config=run_config,
         )
-        run_id = uuid.uuid4().hex
+        record = registry.create()
 
-        async def event_stream():
+        async def execute(record: RunRecord) -> None:
             started = time.perf_counter()
             outcome = "completed"
-            run_metrics: dict = {}
             try:
                 async with asyncio.timeout(resolved.run_timeout_seconds):
-                    async for event in agent.stream(agent_request, run_id):
+                    async for event in agent.stream(agent_request, record.run_id):
                         if event.event == "error":
                             outcome = "agent_error"
-                        if event.data.get("metrics"):
-                            run_metrics = event.data["metrics"]
-                        yield sse(event.event, event.data)
+                        record.apply(event)
+            except asyncio.CancelledError:
+                outcome = "cancelled"
+                record.status = "cancelled"
+                record.error = "The run was cancelled."
+                record.finished_at = time.time()
+                record.touch()
+                raise
             except TimeoutError:
                 outcome = "timeout"
-                yield sse("error", {"message": "The run timed out."})
+                record.status = "failed"
+                record.error = "The run timed out."
+                record.finished_at = time.time()
+                record.touch()
             except TavilyQuotaExhausted:
                 outcome = "quota_exhausted"
-                yield sse(
-                    "error",
-                    {"message": "Page-reading quota is exhausted. The run was aborted."},
-                )
+                record.status = "failed"
+                record.error = "Page-reading quota is exhausted. The run was aborted."
+                record.finished_at = time.time()
+                record.touch()
             except TavilyAuthError:
                 outcome = "auth_error"
-                yield sse(
-                    "error",
-                    {"message": "Page-reading authentication failed. The run was aborted."},
-                )
+                record.status = "failed"
+                record.error = "Page-reading authentication failed. The run was aborted."
+                record.finished_at = time.time()
+                record.touch()
             except Exception:
                 outcome = "error"
-                logger.exception("run %s failed", run_id)
-                yield sse("error", {"message": "The run failed. Check the server logs."})
+                logger.exception("run %s failed", record.run_id)
+                record.status = "failed"
+                record.error = "The run failed. Check the server logs."
+                record.finished_at = time.time()
+                record.touch()
             finally:
                 await gate.release()
                 logger.info(
                     json.dumps(
                         {
-                            "run_id": run_id,
+                            "run_id": record.run_id,
                             "ip_hash": ip_hash,
                             "config": asdict(run_config),
                             "outcome": outcome,
                             "duration_ms": round((time.perf_counter() - started) * 1000, 1),
-                            "metrics": run_metrics,
+                            "metrics": record.metrics,
                         }
                     )
                 )
 
-        return StreamingResponse(
-            event_stream(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        record.task = asyncio.create_task(execute(record))
+        return {"run_id": record.run_id, "status": record.status}
+
+    @app.get("/api/runs/{run_id}")
+    async def get_run(run_id: str, since: int | None = None) -> dict:
+        record = registry.get(run_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Run not found.")
+        if since is not None and since == record.version:
+            return {
+                "run_id": run_id,
+                "status": record.status,
+                "version": record.version,
+                "unchanged": True,
+            }
+        return record.snapshot()
+
+    @app.delete("/api/runs/{run_id}")
+    async def cancel_run(run_id: str) -> dict:
+        record = registry.get(run_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Run not found.")
+        if record.task is not None and not record.task.done():
+            record.task.cancel()
+        return {"run_id": run_id, "status": "cancelling"}
 
     if resolved.static_dir:
         static_path = Path(resolved.static_dir)

@@ -32,13 +32,6 @@ export interface SubQuestionProgress {
   status: string;
 }
 
-export interface StatusData {
-  node: string;
-  message: string;
-  round?: number;
-  subquestions?: SubQuestionProgress[];
-}
-
 export interface Contradiction {
   claim_a: string;
   claim_b: string;
@@ -77,12 +70,6 @@ export interface ReportData {
   sources: ReportSource[];
   cited_source_numbers: number[];
 }
-
-export type StreamEvent =
-  | { event: "status"; data: StatusData }
-  | { event: "report"; data: { report: string; report_data?: ReportData } }
-  | { event: "done"; data: { run_id: string } }
-  | { event: "error"; data: { message: string } };
 
 export interface RunProgress {
   round: number;

@@ -1,17 +1,13 @@
-import { useEffect, useRef, useState } from "react";
-import { ApiError, fetchConfig, streamResearch } from "./api";
+import { useEffect, useState } from "react";
+import { ApiError, cancelRun, fetchConfig, pollRun, startResearch } from "./api";
 import ReportView from "./components/ReportView";
 import RunningView from "./components/RunningView";
 import StartView from "./components/StartView";
-import type {
-  ApiConfig,
-  ReportData,
-  ResearchRequest,
-  RunProgress,
-  StatusData,
-} from "./types";
+import type { ApiConfig, ReportData, ResearchRequest, RunProgress } from "./types";
 
 type Phase = "start" | "running" | "report";
+
+const EMPTY_PROGRESS: RunProgress = { round: 1, activeStage: 0, subquestions: [] };
 
 function stageFor(progress: RunProgress): number {
   if (progress.round > 1) {
@@ -33,39 +29,15 @@ function stageFor(progress: RunProgress): number {
   return 0;
 }
 
-function mergeProgress(previous: RunProgress, data: StatusData): RunProgress {
-  const round = data.round ?? previous.round;
-  let subquestions = previous.subquestions;
-  if (data.subquestions && data.subquestions.length > 0) {
-    const byId = new Map(subquestions.map((item) => [item.id, item]));
-    for (const item of data.subquestions) {
-      const existing = byId.get(item.id);
-      byId.set(item.id, {
-        id: item.id,
-        text: item.text || existing?.text || "",
-        status: item.status,
-      });
-    }
-    subquestions = [...byId.values()];
-  }
-  const next: RunProgress = { round, activeStage: previous.activeStage, subquestions };
-  next.activeStage = Math.max(previous.activeStage, stageFor(next));
-  return next;
-}
-
 export default function App() {
   const [config, setConfig] = useState<ApiConfig | null>(null);
   const [configError, setConfigError] = useState("");
   const [phase, setPhase] = useState<Phase>("start");
-  const [progress, setProgress] = useState<RunProgress>({
-    round: 1,
-    activeStage: 0,
-    subquestions: [],
-  });
+  const [runId, setRunId] = useState<string | null>(null);
+  const [progress, setProgress] = useState<RunProgress>(EMPTY_PROGRESS);
   const [idea, setIdea] = useState("");
   const [report, setReport] = useState<ReportData | null>(null);
   const [error, setError] = useState("");
-  const controllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     fetchConfig()
@@ -75,39 +47,71 @@ export default function App() {
       );
   }, []);
 
-  async function startResearch(request: ResearchRequest) {
-    setIdea(request.idea);
-    setProgress({ round: 1, activeStage: 0, subquestions: [] });
-    setReport(null);
-    setError("");
-    setPhase("running");
-    const controller = new AbortController();
-    controllerRef.current = controller;
-    try {
-      await streamResearch(
-        request,
-        (event) => {
-          if (event.event === "status") {
-            setProgress((previous) => mergeProgress(previous, event.data));
-          } else if (event.event === "report") {
-            if (event.data.report_data) {
-              setReport(event.data.report_data);
-              setPhase("report");
-            } else {
-              setError("The agent returned a report in an unsupported format.");
-              setPhase("start");
-            }
-          } else if (event.event === "error") {
-            setError(event.data.message);
+  useEffect(() => {
+    if (phase !== "running" || !runId) {
+      return;
+    }
+    let stopped = false;
+    let version = -1;
+    let timer: number | undefined;
+    const tick = async () => {
+      try {
+        const snapshot = await pollRun(runId, version);
+        if (stopped || snapshot.unchanged) {
+          return;
+        }
+        version = snapshot.version;
+        const subquestions = snapshot.subquestions ?? [];
+        const round = snapshot.round ?? 1;
+        setProgress({
+          round,
+          subquestions,
+          activeStage: stageFor({ round, subquestions, activeStage: 0 }),
+        });
+        if (snapshot.status === "completed") {
+          stopped = true;
+          if (snapshot.report_data) {
+            setReport(snapshot.report_data);
+            setPhase("report");
+          } else {
+            setError("The agent returned a report in an unsupported format.");
             setPhase("start");
           }
-        },
-        controller.signal,
-      );
-    } catch (err) {
-      if (controller.signal.aborted) {
-        return;
+        } else if (snapshot.status === "failed" || snapshot.status === "cancelled") {
+          stopped = true;
+          setError(
+            snapshot.error ||
+              (snapshot.status === "cancelled" ? "The run was cancelled." : "The run failed."),
+          );
+          setPhase("start");
+        }
+      } catch {
+        // transient network error: keep polling
+      } finally {
+        if (!stopped) {
+          timer = window.setTimeout(tick, 1000);
+        }
       }
+    };
+    void tick();
+    return () => {
+      stopped = true;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [phase, runId]);
+
+  async function startResearchRun(request: ResearchRequest) {
+    setIdea(request.idea);
+    setProgress(EMPTY_PROGRESS);
+    setReport(null);
+    setError("");
+    try {
+      const started = await startResearch(request);
+      setRunId(started.run_id);
+      setPhase("running");
+    } catch (err) {
       if (err instanceof ApiError) {
         setError(
           err.status === 429 ? `Rate limited or too many runs: ${err.message}` : err.message,
@@ -118,34 +122,35 @@ export default function App() {
         setError("The run failed.");
       }
       setPhase("start");
-    } finally {
-      if (controllerRef.current === controller) {
-        controllerRef.current = null;
-      }
     }
   }
 
-  function cancelRun() {
-    controllerRef.current?.abort();
-    controllerRef.current = null;
+  async function cancelRunHandler() {
+    if (runId) {
+      try {
+        await cancelRun(runId);
+      } catch {
+        // stop polling anyway
+      }
+    }
+    setRunId(null);
     setPhase("start");
   }
 
   function newBrief() {
+    setRunId(null);
     setPhase("start");
     setReport(null);
     setError("");
   }
 
-  const minutesUntilStop = config
-    ? Math.round(config.limits.run_timeout_seconds / 60)
-    : 10;
+  const minutesUntilStop = config ? Math.round(config.limits.run_timeout_seconds / 60) : 20;
 
   return (
     <div className={`screen${phase === "report" ? " screen-report" : ""}`}>
       <div className="column">
         {phase === "start" && config && (
-          <StartView config={config} onSubmit={startResearch} error={error} />
+          <StartView config={config} onSubmit={startResearchRun} error={error} />
         )}
         {phase === "running" && config && (
           <RunningView
@@ -153,12 +158,10 @@ export default function App() {
             progress={progress}
             roundsTotal={config.defaults.max_rounds}
             minutesUntilStop={minutesUntilStop}
-            onCancel={cancelRun}
+            onCancel={cancelRunHandler}
           />
         )}
-        {phase === "report" && report && (
-          <ReportView data={report} onNewBrief={newBrief} />
-        )}
+        {phase === "report" && report && <ReportView data={report} onNewBrief={newBrief} />}
         {!config && !configError && <p className="disclosure">Loading…</p>}
         {configError && <p className="error-line">{configError}</p>}
       </div>
